@@ -2,10 +2,11 @@
 package middleware
 
 import (
-	"github.com/aekam27/Semantic/pkg/cache_service"
-	"github.com/aekam27/Semantic/pkg/token"
 	"net/http"
 	"strings"
+
+	"github.com/aekam27/Semantic/pkg/cache_service"
+	"github.com/aekam27/Semantic/pkg/token"
 )
 
 type Authenticator struct {

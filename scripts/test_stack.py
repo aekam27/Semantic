@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -44,7 +45,7 @@ def request(url, payload=None, *, headers=None, status=200, method=None, compres
         response = exc
     with response:
         if response.status != status:
-            raise AssertionError(f"{req.method if method else req.get_method()} {url} got {response.status}, expected {status}")
+            raise AssertionError(f"{req.get_method()} {url} got {response.status}, expected {status}")
         if status >= 300:
             return response.headers
         body = response.read()
@@ -83,15 +84,16 @@ def serve(args, address, env, cwd=ROOT):
         yield address
     finally:
         if child.poll() is None:
-            child.terminate()
+            # Let Uvicorn return through Python's normal cleanup path. On macOS
+            # re-raising SIGTERM skips the model's semaphore finalizers.
+            child.send_signal(signal.SIGINT)
             try:
                 child.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
                 raise
-            # Uvicorn may re-raise SIGTERM after graceful shutdown.
-            if child.returncode not in (0, -15):
+            if child.returncode != 0:
                 raise RuntimeError(f"Unexpected shutdown status {child.returncode}")
 
 

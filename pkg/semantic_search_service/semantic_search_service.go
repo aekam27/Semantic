@@ -4,11 +4,12 @@ package semantic_search_service
 import (
 	"context"
 	"encoding/json"
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"log"
 	"net/http"
 	"strings"
 	"unicode/utf8"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/aekam27/Semantic/pkg/dao"
 	util "github.com/aekam27/Semantic/pkg/utils"

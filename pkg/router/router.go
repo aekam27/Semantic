@@ -2,9 +2,10 @@
 package router
 
 import (
+	"net/http"
+
 	"github.com/aekam27/Semantic/pkg/auth_service"
 	"github.com/aekam27/Semantic/pkg/middleware"
-	"net/http"
 )
 
 type Routes struct {

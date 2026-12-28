@@ -3,6 +3,7 @@ package connections
 import (
 	"context"
 	"errors"
+
 	"github.com/redis/go-redis/v9"
 
 	"github.com/aekam27/Semantic/pkg/config"

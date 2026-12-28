@@ -3,9 +3,10 @@ package dao
 import (
 	"context"
 	"errors"
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"regexp"
 	"strings"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // defaultNumCandidates is how many nearest neighbours Atlas considers before

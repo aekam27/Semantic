@@ -65,14 +65,32 @@ jobs:
       - name: Test the Python service
         working-directory: python_server
         run: python -m unittest -v
-      - name: Run API and model with Redis, Atlas Local and Elasticsearch
+      - name: Package and verify the Linux distribution
+        run: |
+          python scripts/package.py 1.0.0 --target linux
+          cd dist
+          sha256sum --check SHA256SUMS
+          tar -xzf Semantic-1.0.0-linux-amd64.tar.gz
+          cd Semantic-1.0.0-linux-amd64
+          test "$(cat COMMIT)" = "$GITHUB_SHA"
+          ./semantic -version
+          sha256sum semantic
+      - name: Run the bundle with Redis, Atlas Local and Elasticsearch
+        working-directory: dist/Semantic-1.0.0-linux-amd64
         run: |
           docker compose up -d
-          go build -o "$RUNNER_TEMP/semantic" .
-          python scripts/test_stack.py "$RUNNER_TEMP/semantic"
+          python scripts/test_stack.py ./semantic
       - name: Show service diagnostics
         if: failure()
-        run: docker compose logs --tail=40
+        run: |
+          if [ -d dist/Semantic-1.0.0-linux-amd64 ]; then
+            cd dist/Semantic-1.0.0-linux-amd64
+            docker compose logs --tail=40
+          fi
       - name: Remove test services
         if: always()
-        run: docker compose down -v
+        run: |
+          if [ -d dist/Semantic-1.0.0-linux-amd64 ]; then
+            cd dist/Semantic-1.0.0-linux-amd64
+            docker compose down -v
+          fi

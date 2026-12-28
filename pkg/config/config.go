@@ -127,7 +127,8 @@ func Load() (Config, error) {
 			Collection: stringEnv("MONGODB_COLLECTION", "vectormap"),
 		},
 		Redis: RedisConfig{
-			Addr: stringEnv("REDIS_ADDR", "localhost:6379"), URL: os.Getenv("REDIS_URL"),
+			Addr: stringEnv("REDIS_ADDR", "localhost:6379"),
+			URL:  os.Getenv("REDIS_URL"),
 		},
 		EmbeddingServiceURL: embedding,
 		RequestTimeout:      requestTimeout,

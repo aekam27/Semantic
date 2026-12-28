@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -26,7 +28,16 @@ import (
 // shutdownGrace is how long in-flight requests get to finish on SIGTERM.
 const shutdownGrace = 15 * time.Second
 
+// Distribution builds include the source version and commit.
+var version = "development"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print the Semantic version and exit")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println("Semantic", version)
+		return
+	}
 	if err := run(); err != nil {
 		log.Fatalf("fatal: %v", err)
 	}
@@ -62,7 +73,10 @@ func run() error {
 		LimitSearch: middleware.RateLimit(redisClient, "search", cfg.SearchRPM),
 	}
 	// Never forward an upstream key or search text through a redirect.
-	client := &http.Client{Timeout: cfg.RequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{
+		Timeout:       cfg.RequestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	defer client.CloseIdleConnections()
 	if cfg.Mongo.URI != "" {
 		mongo, err := connections.NewMongo(dialCtx, cfg.Mongo)
@@ -77,13 +91,17 @@ func run() error {
 			}
 		}()
 		routes.Mongo = &semantic_search_service.Handler{
-			DAO: dao.InitializeMongoDAO(mongo, cfg.Mongo.Collection), EmbeddingURL: cfg.EmbeddingServiceURL, Client: client,
+			DAO:          dao.InitializeMongoDAO(mongo, cfg.Mongo.Collection),
+			EmbeddingURL: cfg.EmbeddingServiceURL,
+			Client:       client,
 		}
 	}
 	if cfg.Elastic.URL != "" {
 		routes.Elastic = &semantic_search_service.Handler{
-			DAO: &dao.Elastic{Config: cfg.Elastic, Client: client}, FixedIndex: cfg.Elastic.Index,
-			EmbeddingURL: cfg.EmbeddingServiceURL, Client: client,
+			DAO:          &dao.Elastic{Config: cfg.Elastic, Client: client},
+			FixedIndex:   cfg.Elastic.Index,
+			EmbeddingURL: cfg.EmbeddingServiceURL,
+			Client:       client,
 		}
 	}
 	cancelDial()

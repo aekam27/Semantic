@@ -2,98 +2,94 @@
 package semantic_search_service
 
 import (
+	"context"
 	"encoding/json"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"log"
 	"net/http"
 	"strings"
-
-	"go.mongodb.org/mongo-driver/bson"
+	"unicode/utf8"
 
 	"github.com/aekam27/Semantic/pkg/dao"
 	util "github.com/aekam27/Semantic/pkg/utils"
 )
 
-// maxBodyBytes caps the search payload we are willing to read.
-const maxBodyBytes = 1 << 16 // 64 KiB
-
-// Handler serves the vector search endpoint.
+// Handler shares embedding, validation and response handling across backends.
 type Handler struct {
-	dao          dao.MongoDAO
-	embeddingURL string
-	client       *http.Client
+	DAO          dao.Searcher
+	EmbeddingURL string
+	Client       *http.Client
+	FixedIndex   string
 }
 
-// NewHandler builds the search handler.
-func NewHandler(mongoDAO dao.MongoDAO, embeddingURL string, client *http.Client) *Handler {
-	return &Handler{dao: mongoDAO, embeddingURL: embeddingURL, client: client}
+type Payload struct {
+	SearchIndex string `json:"searchIndex"`
+	Path        string `json:"path"`
+	Text        string `json:"text"`
+	Project     string `json:"project"`
+	Limit       int64  `json:"limit"`
 }
 
-// MongoVector is the request payload for a vector search.
-type MongoVector struct {
-	SearchIndex string `json:"searchIndex,omitempty"`
-	Path        string `json:"path,omitempty"`
-	Text        string `json:"text,omitempty"`
-	Project     string `json:"project,omitempty"`
-	Limit       int64  `json:"limit,omitempty"`
-}
-
-// MongoVectorSearch embeds the query text and returns the nearest documents.
-func (h *Handler) MongoVectorSearch(w http.ResponseWriter, r *http.Request) {
-	details, err := decodePayload(r)
-	if err != nil {
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var details Payload
+	if err := util.DecodeRequest(w, r, &details); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(details.Text) == "" {
-		http.Error(w, "text is required", http.StatusBadRequest)
+	details.Text = strings.TrimSpace(details.Text)
+	if details.Text == "" || utf8.RuneCountInString(details.Text) > 8192 {
+		http.Error(w, "text must contain 1 to 8192 characters", http.StatusBadRequest)
 		return
 	}
-
+	if h.FixedIndex != "" && details.SearchIndex == "" {
+		details.SearchIndex = h.FixedIndex
+	}
+	search := dao.VectorSearch{SearchIndex: details.SearchIndex, Path: details.Path, Project: details.Project, Limit: details.Limit}
+	if !search.ValidFields() || (h.FixedIndex != "" && details.SearchIndex != h.FixedIndex) {
+		http.Error(w, "Invalid searchIndex, path or project", http.StatusBadRequest)
+		return
+	}
 	ctx := r.Context()
-
-	embeddingResp, err := util.PostJSON(ctx, h.client, h.embeddingURL, map[string]string{"name": details.Text})
+	if h.Client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.Client.Timeout)
+		defer cancel()
+	}
+	data, err := util.PostJSON(ctx, h.Client, h.EmbeddingURL, map[string]string{"name": details.Text}, "")
 	if err != nil {
-		log.Printf("search: embedding service: %v", err)
-		http.Error(w, "Server error", http.StatusBadGateway)
+		log.Printf("embedding request failed: %v", err)
+		http.Error(w, "Embedding service unavailable", http.StatusBadGateway)
 		return
 	}
-
-	var vectorData map[string]bson.A
-	if err := json.Unmarshal(embeddingResp, &vectorData); err != nil {
-		log.Printf("search: decode embedding response: %v", err)
-		http.Error(w, "Server error", http.StatusBadGateway)
+	// Decode numbers individually so JSON null cannot silently become a zero.
+	var response struct {
+		Vector []*float64 `json:"vector_embedding"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil || len(response.Vector) == 0 || len(response.Vector) > 4096 {
+		http.Error(w, "Invalid embedding", http.StatusBadGateway)
 		return
 	}
-
-	result, err := h.dao.VectorFind(ctx, dao.VectorSearch{
-		SearchIndex: details.SearchIndex,
-		Path:        details.Path,
-		Project:     details.Project,
-		Limit:       details.Limit,
-		QueryVector: vectorData["vector_embedding"],
-	})
+	search.QueryVector = make([]float64, len(response.Vector))
+	for i, n := range response.Vector {
+		if n == nil {
+			http.Error(w, "Invalid embedding", http.StatusBadGateway)
+			return
+		}
+		search.QueryVector[i] = *n
+	}
+	result, err := h.DAO.VectorFind(ctx, search)
 	if err != nil {
-		log.Printf("search: vector find: %v", err)
-		http.Error(w, "Server error", http.StatusInternalServerError)
+		log.Printf("vector search failed: %v", err)
+		http.Error(w, "Search backend unavailable", http.StatusBadGateway)
 		return
 	}
-
-	jsonString, err := json.Marshal(bson.M{"data": result})
+	if result == nil {
+		result = make([]bson.M, 0)
+	}
+	encoded, err := json.Marshal(map[string]any{"data": result})
 	if err != nil {
-		log.Printf("search: marshal results: %v", err)
-		http.Error(w, "Server error", http.StatusInternalServerError)
+		http.Error(w, "Unable to encode results", http.StatusInternalServerError)
 		return
 	}
-
-	util.GZIPResp(w, jsonString)
-}
-
-func decodePayload(r *http.Request) (MongoVector, error) {
-	var payload MongoVector
-	decoder := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBodyBytes))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
-		return MongoVector{}, err
-	}
-	return payload, nil
+	util.WriteJSON(w, r, encoded)
 }

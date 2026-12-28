@@ -5,33 +5,10 @@ import (
 	"context"
 	"fmt"
 
-	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/aekam27/Semantic/pkg/connections"
 )
-
-// defaultNumCandidates is how many nearest neighbours Atlas considers before
-// trimming to the requested limit. Atlas recommends oversampling by 10-20x.
-const defaultNumCandidates = 420
-
-// maxLimit caps how many documents a single search may return, so a client
-// cannot ask for the whole collection.
-const maxLimit int64 = 100
-
-// VectorSearch is a query against a vector index.
-type VectorSearch struct {
-	SearchIndex   string
-	Path          string
-	Project       string
-	Limit         int64
-	NumCandidates int
-	QueryVector   bson.A
-}
-
-// MongoDAO reads documents by vector similarity.
-type MongoDAO interface {
-	VectorFind(ctx context.Context, search VectorSearch) ([]bson.M, error)
-}
 
 type mongoDB struct {
 	conn       *connections.Mongo
@@ -39,26 +16,15 @@ type mongoDB struct {
 }
 
 // InitializeMongoDAO builds a MongoDAO backed by conn.
-func InitializeMongoDAO(conn *connections.Mongo, collection string) MongoDAO {
+func InitializeMongoDAO(conn *connections.Mongo, collection string) Searcher {
 	return &mongoDB{conn: conn, collection: collection}
 }
 
 func (rep *mongoDB) VectorFind(ctx context.Context, search VectorSearch) ([]bson.M, error) {
-	if search.SearchIndex == "" || search.Path == "" {
-		return nil, fmt.Errorf("searchIndex and path are required")
+	if err := search.validate(); err != nil {
+		return nil, err
 	}
-	if len(search.QueryVector) == 0 {
-		return nil, fmt.Errorf("query vector is empty")
-	}
-
-	limit := search.Limit
-	if limit <= 0 || limit > maxLimit {
-		limit = maxLimit
-	}
-	numCandidates := search.NumCandidates
-	if numCandidates <= 0 {
-		numCandidates = defaultNumCandidates
-	}
+	limit, numCandidates := search.bounds()
 
 	pipeline := bson.A{
 		bson.D{{Key: "$vectorSearch", Value: bson.D{
@@ -79,7 +45,7 @@ func (rep *mongoDB) VectorFind(ctx context.Context, search VectorSearch) ([]bson
 	}
 	defer cur.Close(ctx)
 
-	var results []bson.M
+	results := make([]bson.M, 0)
 	if err := cur.All(ctx, &results); err != nil {
 		return nil, fmt.Errorf("decode vector search results: %w", err)
 	}

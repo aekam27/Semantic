@@ -7,7 +7,18 @@ import (
 
 const validSecret = "a-test-secret-that-is-long-enough-32"
 
+func validEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"MONGODB_URI", "ADDR", "MONGODB_COLLECTION", "REDIS_ADDR", "REDIS_URL", "TOKEN_RPM", "SEARCH_RPM", "ELASTICSEARCH_URL", "ELASTICSEARCH_INDEX", "ELASTICSEARCH_API_KEY", "EMBEDDING_SERVICE_URL", "TOKEN_TTL", "REQUEST_TIMEOUT"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("TOKEN_ISSUER_KEY", "independent-example-issuer-key-for-tests")
+}
+
 func TestLoadRequiresJWTSecret(t *testing.T) {
+	validEnv(t)
+	t.Setenv("JWT_SECRET", "")
 	t.Setenv("MONGODB_URI", "mongodb://localhost:27017")
 
 	if _, err := Load(); err == nil {
@@ -25,7 +36,7 @@ func TestLoadRejectsShortJWTSecret(t *testing.T) {
 }
 
 func TestLoadRequiresMongoURI(t *testing.T) {
-	t.Setenv("JWT_SECRET", validSecret)
+	validEnv(t)
 
 	if _, err := Load(); err == nil {
 		t.Fatal("expected an error when MONGODB_URI is unset")
@@ -33,7 +44,7 @@ func TestLoadRequiresMongoURI(t *testing.T) {
 }
 
 func TestLoadAppliesDefaults(t *testing.T) {
-	t.Setenv("JWT_SECRET", validSecret)
+	validEnv(t)
 	t.Setenv("MONGODB_URI", "mongodb://localhost:27017")
 
 	cfg, err := Load()
@@ -56,7 +67,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 }
 
 func TestLoadReadsOverrides(t *testing.T) {
-	t.Setenv("JWT_SECRET", validSecret)
+	validEnv(t)
 	t.Setenv("MONGODB_URI", "mongodb://example:27017")
 	t.Setenv("ADDR", ":9000")
 	t.Setenv("MONGODB_DATABASE", "other")
@@ -81,7 +92,7 @@ func TestLoadReadsOverrides(t *testing.T) {
 }
 
 func TestDurationEnvAcceptsBothForms(t *testing.T) {
-	t.Setenv("JWT_SECRET", validSecret)
+	validEnv(t)
 	t.Setenv("MONGODB_URI", "mongodb://localhost:27017")
 
 	t.Setenv("TOKEN_TTL", "45m")
@@ -105,5 +116,48 @@ func TestDurationEnvAcceptsBothForms(t *testing.T) {
 	t.Setenv("TOKEN_TTL", "not-a-duration")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected an error for an unparseable TOKEN_TTL")
+	}
+}
+
+func TestInvalidConfig(t *testing.T) {
+	for _, tc := range []struct{ k, v string }{
+		{"TOKEN_ISSUER_KEY", ""}, {"TOKEN_ISSUER_KEY", "short"}, {"TOKEN_ISSUER_KEY", validSecret},
+		{"TOKEN_TTL", "0"}, {"TOKEN_TTL", "-1s"}, {"TOKEN_TTL", "500ms"}, {"REQUEST_TIMEOUT", "0s"}, {"TOKEN_TTL", "9900000000000000000"},
+		{"TOKEN_RPM", "0"}, {"SEARCH_RPM", "-1"}, {"SEARCH_RPM", "lots"},
+		{"ELASTICSEARCH_URL", "http://localhost:9200"}, {"ELASTICSEARCH_INDEX", "docs"}, {"ELASTICSEARCH_API_KEY", "key"}, {"EMBEDDING_SERVICE_URL", "not-a-url"},
+	} {
+		t.Run(tc.k, func(t *testing.T) {
+			validEnv(t)
+			t.Setenv("MONGODB_URI", "mongodb://localhost:27017")
+			t.Setenv(tc.k, tc.v)
+			if _, err := Load(); err == nil {
+				t.Errorf("accepted %s = %q", tc.k, tc.v)
+			}
+		})
+	}
+}
+
+func TestElasticOnly(t *testing.T) {
+	validEnv(t)
+	t.Setenv("ELASTICSEARCH_URL", "http://localhost:9200/")
+	t.Setenv("ELASTICSEARCH_INDEX", "docs")
+	t.Setenv("TOKEN_RPM", "25")
+	cfg, err := Load()
+	if err != nil || cfg.Elastic.URL != "http://localhost:9200" || cfg.TokenRPM != 25 || cfg.SearchRPM != 60 {
+		t.Fatalf("config %v", err)
+	}
+	t.Setenv("ELASTICSEARCH_API_KEY", "test")
+	if _, err = Load(); err == nil {
+		t.Fatal("key allowed over HTTP")
+	}
+	t.Setenv("ELASTICSEARCH_URL", "https://example.com")
+	if _, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"*", "docs,other", "../docs", ".internal", "_all", "a?b", "-bad"} {
+		t.Setenv("ELASTICSEARCH_INDEX", name)
+		if _, err = Load(); err == nil {
+			t.Errorf("accepted index %q", name)
+		}
 	}
 }

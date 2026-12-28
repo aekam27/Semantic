@@ -133,3 +133,29 @@ func TestParseRejectsGarbage(t *testing.T) {
 		}
 	}
 }
+
+func TestDistinctSessionsForSameUser(t *testing.T) {
+	issuer := newTestIssuer(t, time.Minute)
+	a, _, err := issuer.Issue("same@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := issuer.Issue("same@example.com")
+	if err != nil || a == b {
+		t.Fatalf("expected unique sessions, got error %v", err)
+	}
+}
+
+func TestRejectMissingAuthorizationOrID(t *testing.T) {
+	issuer := newTestIssuer(t, time.Minute)
+	for _, c := range []Claims{{Authorized: true, Email: "u"}, {Email: "u", RegisteredClaims: jwt.RegisteredClaims{ID: "x"}}, {Authorized: true, RegisteredClaims: jwt.RegisteredClaims{ID: "x"}}} {
+		c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
+		raw, err := jwt.NewWithClaims(signingMethod, c).SignedString(testSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = issuer.Parse(raw); !errors.Is(err, ErrInvalidToken) {
+			t.Fatal("accepted incomplete session")
+		}
+	}
+}

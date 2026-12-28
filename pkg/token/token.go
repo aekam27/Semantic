@@ -2,6 +2,7 @@
 package token
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"time"
@@ -43,13 +44,15 @@ func NewIssuer(secret []byte, ttl time.Duration) (*Issuer, error) {
 
 // Issue returns a signed token for email along with its expiry.
 func (i *Issuer) Issue(email string) (string, time.Time, error) {
-	expiresAt := time.Now().Add(i.ttl)
+	now := time.Now()
+	expiresAt := now.Add(i.ttl).Truncate(time.Second)
 	claims := Claims{
 		Email:      email,
 		Authorized: true,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			IssuedAt:  jwt.NewNumericDate(now),
+			ID:        rand.Text(),
 		},
 	}
 
@@ -73,6 +76,9 @@ func (i *Issuer) Parse(raw string) (*Claims, error) {
 	)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidToken, err)
+	}
+	if !claims.Authorized || claims.Email == "" || claims.ID == "" {
+		return nil, ErrInvalidToken
 	}
 	return claims, nil
 }

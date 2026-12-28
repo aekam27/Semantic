@@ -14,31 +14,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-go@v7
         with:
-          # Honours the go directive in go.mod, which pins a patch release
-          # carrying the current standard library security fixes.
           go-version-file: go.mod
-          cache: true
-
-      - name: Check formatting
+      - name: Check formatting and module files
         run: |
-          unformatted=$(gofmt -l .)
+          go mod tidy -diff
+          go mod verify
+          unformatted=$(gofmt -l main.go pkg)
           if [ -n "$unformatted" ]; then
-            echo "These files need gofmt:"
             echo "$unformatted"
             exit 1
           fi
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Build
-        run: go build ./...
-
-      - name: Test
-        run: go test -race -coverprofile=coverage.out ./...
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -race -coverpkg=./... -coverprofile=coverage.out ./...
 
   govulncheck:
     runs-on: ubuntu-latest
@@ -52,22 +42,37 @@ jobs:
 
   python:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: python_server
+    timeout-minutes: 20
+    env:
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      OMP_NUM_THREADS: "2"
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: "3.12"
           cache: pip
-          cache-dependency-path: python_server/requirements.txt
-
-      - name: Install dependencies
+          cache-dependency-path: python_server/requirements*.txt
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install CPU dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Check the app imports cleanly
-        run: python -c "import app"
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r python_server/requirements-test.txt
+          python -m pip check
+      - name: Test the Python service
+        working-directory: python_server
+        run: python -m unittest -v
+      - name: Run API and model with Redis, Atlas Local and Elasticsearch
+        run: |
+          docker compose up -d
+          go build -o "$RUNNER_TEMP/semantic" .
+          python scripts/test_stack.py "$RUNNER_TEMP/semantic"
+      - name: Show service diagnostics
+        if: failure()
+        run: docker compose logs --tail=40
+      - name: Remove test services
+        if: always()
+        run: docker compose down -v

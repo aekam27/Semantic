@@ -1,0 +1,17 @@
+# Disposable integration services. The API and sidecar run on the host.
+services:
+  redis:
+    image: redis:8.4-alpine
+    ports: ["127.0.0.1:16379:6379"]
+  atlas:
+    image: mongodb/mongodb-atlas-local:8.0.37
+    hostname: atlas
+    ports: ["127.0.0.1:27018:27017"]
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports: ["127.0.0.1:19200:9200"]

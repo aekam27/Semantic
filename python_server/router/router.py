@@ -1,11 +1,14 @@
-from fastapi import APIRouter, Depends
-from vector_embedding_service.vector_embedding import VectorController
+from fastapi import APIRouter, HTTPException, Request
+
 from vector_embedding_service.payload_dtos import Payload
 
 router = APIRouter()
 
 
+# A synchronous route keeps CPU inference off the ASGI event loop.
 @router.post("/vectorEmbeddings/")
-async def generate_embeddings(payload: Payload, vector_controller: VectorController = Depends()):
-    rawText = payload.name
-    return vector_controller.generate_embeddings(rawText)
+def generate_embeddings(payload: Payload, request: Request):
+    try:
+        return request.app.state.controller.generate_embeddings(payload.name)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(503, "Embedding unavailable") from exc

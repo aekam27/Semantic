@@ -1,105 +1,64 @@
-// Package auth_service issues API tokens.
+// Package auth_service issues API tokens for trusted server-side callers.
 package auth_service
 
 import (
-	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
-	"log"
 	"net/http"
+	"net/mail"
 	"strings"
 
 	"github.com/aekam27/Semantic/pkg/cache_service"
 	"github.com/aekam27/Semantic/pkg/token"
+	util "github.com/aekam27/Semantic/pkg/utils"
 )
 
-// maxBodyBytes caps the credential payload we are willing to read.
-const maxBodyBytes = 1 << 16 // 64 KiB
-
-// Handler serves the token endpoint.
 type Handler struct {
 	issuer *token.Issuer
 	store  *cache_service.TokenStore
-
-	// onIssue, when set, is called after a token is persisted so the
-	// authenticator can pick it up straight away. Without it a caller has to
-	// wait for the next refresh tick before the token it was just handed
-	// actually works.
-	onIssue func(context.Context) error
+	key    [32]byte
 }
 
-// NewHandler builds the token endpoint handler. onIssue may be nil.
-func NewHandler(
-	issuer *token.Issuer,
-	store *cache_service.TokenStore,
-	onIssue func(context.Context) error,
-) *Handler {
-	return &Handler{issuer: issuer, store: store, onIssue: onIssue}
+func NewHandler(issuer *token.Issuer, store *cache_service.TokenStore, issuerKey string) *Handler {
+	return &Handler{issuer: issuer, store: store, key: sha256.Sum256([]byte(issuerKey))}
 }
 
-// Creds is the request payload for a token.
 type Creds struct {
-	Email string `json:"email,omitempty"`
+	Email string `json:"email"`
 	Name  string `json:"name,omitempty"`
 }
 
-// GenerateToken issues a token for the supplied email.
+// The issuer authenticates the user outside this service. Only the issuer
+// should hold this key. It is independent of the JWT signing secret.
 func (h *Handler) GenerateToken(w http.ResponseWriter, r *http.Request) {
-	creds, err := decodeCreds(r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+	w.Header().Set("Cache-Control", "no-store")
+	keys := r.Header.Values("X-API-Key")
+	provided := sha256.Sum256([]byte(r.Header.Get("X-API-Key")))
+	if len(keys) != 1 || keys[0] == "" || subtle.ConstantTimeCompare(provided[:], h.key[:]) != 1 {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if strings.TrimSpace(creds.Email) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "email is required"})
-		return
-	}
-
-	signed, expiresAt, err := h.issuer.Issue(creds.Email)
-	if err != nil {
-		log.Printf("auth: issue token: %v", err)
-		http.Error(w, "Server error", http.StatusInternalServerError)
-		return
-	}
-
-	record := cache_service.TokenRecord{
-		Email:     creds.Email,
-		Token:     signed,
-		ExpiresAt: expiresAt.Unix(),
-	}
-	if err := h.store.Add(r.Context(), record); err != nil {
-		// The middleware authorises against the stored set, so a token we
-		// could not persist would be rejected on every subsequent request.
-		// Failing here is clearer than handing back a token that never works.
-		log.Printf("auth: persist token: %v", err)
-		http.Error(w, "Server error", http.StatusInternalServerError)
-		return
-	}
-
-	if h.onIssue != nil {
-		// Best effort: the periodic refresh will catch up regardless, so a
-		// failure here costs latency rather than correctness.
-		if err := h.onIssue(r.Context()); err != nil {
-			log.Printf("auth: refresh after issue: %v", err)
-		}
-	}
-
-	writeJSON(w, http.StatusOK, map[string]string{"token": signed})
-}
-
-func decodeCreds(r *http.Request) (Creds, error) {
 	var creds Creds
-	decoder := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBodyBytes))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&creds); err != nil {
-		return Creds{}, err
+	if err := util.DecodeRequest(w, r, &creds); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
 	}
-	return creds, nil
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	creds.Email = strings.TrimSpace(creds.Email)
+	address, err := mail.ParseAddress(creds.Email)
+	if err != nil || len(creds.Email) > 254 || address.Address != creds.Email {
+		http.Error(w, "A valid email is required", http.StatusBadRequest)
+		return
+	}
+	signed, expiry, err := h.issuer.Issue(creds.Email)
+	if err != nil {
+		http.Error(w, "Token unavailable", http.StatusInternalServerError)
+		return
+	}
+	if err := h.store.Add(r.Context(), signed, creds.Email, expiry); err != nil {
+		http.Error(w, "Session store unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(payload); err != nil {
-		log.Printf("auth: write response: %v", err)
-	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"token": signed})
 }

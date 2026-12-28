@@ -1,4 +1,4 @@
-// Package util holds small HTTP helpers shared by the services.
+// Package util holds shared HTTP helpers.
 package util
 
 import (
@@ -6,61 +6,83 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 )
 
-// maxResponseBytes caps how much an upstream service can make us buffer.
-const maxResponseBytes = 32 << 20 // 32 MiB
+const maxResponseBytes = 32 << 20
 
-// PostJSON posts doc as JSON to url and returns the response body.
-//
-// The caller's context governs the request, so a slow embedding service cannot
-// pin a request goroutine indefinitely.
-func PostJSON(ctx context.Context, client *http.Client, url string, doc interface{}) ([]byte, error) {
-	requestBytes, err := json.Marshal(doc)
-	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+// DecodeRequest requires exactly one JSON object and checks the entire body,
+// including trailing whitespace, against the size limit.
+func DecodeRequest(w http.ResponseWriter, r *http.Request, dst any) error {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	d.DisallowUnknownFields()
+	if err := d.Decode(dst); err != nil {
+		return err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(requestBytes))
-	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("trailing request data")
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("call %s: %w", url, err)
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, fmt.Errorf("call %s: unexpected status %s", url, res.Status)
-	}
-
-	return io.ReadAll(io.LimitReader(res.Body, maxResponseBytes))
+	return nil
 }
 
-// GZIPResp writes respData to w as a gzipped JSON response.
-func GZIPResp(w http.ResponseWriter, respData []byte) {
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	if _, err := gz.Write(respData); err != nil {
-		http.Error(w, "Failed to compress the content", http.StatusInternalServerError)
-		return
+func PostJSON(ctx context.Context, client *http.Client, url string, doc any, apiKey string) ([]byte, error) {
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return nil, err
 	}
-	if err := gz.Close(); err != nil {
-		http.Error(w, "Failed to close the gzip writer", http.StatusInternalServerError)
-		return
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "ApiKey "+apiKey)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return nil, fmt.Errorf("unexpected upstream status %d", res.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
+	if len(data) > maxResponseBytes {
+		return nil, errors.New("upstream response too large")
+	}
+	return data, err
+}
 
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		format, params, hasParams := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(format), "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		k, v, ok := strings.Cut(strings.TrimSpace(params), "=")
+		q, err := strconv.ParseFloat(v, 64)
+		return ok && k == "q" && err == nil && q > 0 && q <= 1
+	}
+	return false
+}
+
+func WriteJSON(w http.ResponseWriter, r *http.Request, data []byte) {
+	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Encoding", "gzip")
-	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(buf.Bytes()); err != nil {
-		// The header is already out; nothing left to do but stop.
+	if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		defer gz.Close()
+		_, _ = gz.Write(data)
 		return
 	}
+	_, _ = w.Write(data)
 }

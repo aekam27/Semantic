@@ -3,8 +3,6 @@ package dao
 import (
 	"context"
 	"testing"
-
-	"go.mongodb.org/mongo-driver/bson"
 )
 
 // These cases are all rejected before the database is touched, so a nil
@@ -18,11 +16,11 @@ func TestVectorFindRejectsIncompleteSearches(t *testing.T) {
 	}{
 		{
 			name:   "missing search index",
-			search: VectorSearch{Path: "embedding", QueryVector: bson.A{0.1}},
+			search: VectorSearch{Path: "embedding", QueryVector: []float64{0.1}},
 		},
 		{
 			name:   "missing path",
-			search: VectorSearch{SearchIndex: "idx", QueryVector: bson.A{0.1}},
+			search: VectorSearch{SearchIndex: "idx", QueryVector: []float64{0.1}},
 		},
 		{
 			name:   "empty query vector",

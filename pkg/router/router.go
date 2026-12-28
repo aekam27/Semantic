@@ -2,52 +2,32 @@
 package router
 
 import (
-	"encoding/json"
 	"net/http"
-
-	"github.com/gorilla/mux"
 
 	"github.com/aekam27/Semantic/pkg/auth_service"
 	"github.com/aekam27/Semantic/pkg/middleware"
-	"github.com/aekam27/Semantic/pkg/semantic_search_service"
 )
 
-// NewRouter builds the HTTP handler tree.
-//
-// Routes used to be declared in a table that carried a Host field, but every
-// entry set it to "*" and the value was passed to mux.Route.Host, whose return
-// value was discarded — so it never filtered anything. The table is gone and
-// routes are declared directly.
-func NewRouter(
-	auth *middleware.Authenticator,
-	authHandler *auth_service.Handler,
-	searchHandler *semantic_search_service.Handler,
-) *mux.Router {
-	r := mux.NewRouter().StrictSlash(true)
-	r.Use(middleware.Recover)
-	r.Use(mux.CORSMethodMiddleware(r))
-
-	r.HandleFunc("/healthz", health).Methods(http.MethodGet).Name("health")
-
-	v1 := r.PathPrefix("/v1").Subrouter()
-
-	// Public: exchanges an email for a token.
-	v1.HandleFunc("/generateToken", authHandler.GenerateToken).
-		Methods(http.MethodPost).
-		Name("getToken")
-
-	// Everything below requires a bearer token.
-	secured := v1.NewRoute().Subrouter()
-	secured.Use(auth.Middleware)
-	secured.HandleFunc("/mget", searchHandler.MongoVectorSearch).
-		Methods(http.MethodPost).
-		Name("mongoVectorSearch")
-
-	return r
+type Routes struct {
+	Auth                     *middleware.Authenticator
+	Issue                    *auth_service.Handler
+	Mongo, Elastic           http.Handler
+	LimitTokens, LimitSearch func(http.Handler) http.Handler
 }
 
-func health(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+// Register only the backends selected at startup.
+func NewRouter(routes Routes) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.Handle("POST /v1/generateToken", routes.LimitTokens(http.HandlerFunc(routes.Issue.GenerateToken)))
+	mux.Handle("POST /v1/revokeToken", routes.Auth.Middleware(http.HandlerFunc(routes.Auth.Revoke)))
+	for path, handler := range map[string]http.Handler{"POST /v1/mget": routes.Mongo, "POST /v1/eget": routes.Elastic} {
+		if handler != nil {
+			mux.Handle(path, routes.LimitSearch(routes.Auth.Middleware(handler)))
+		}
+	}
+	return middleware.Recover(mux)
 }

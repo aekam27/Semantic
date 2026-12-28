@@ -1,27 +1,29 @@
 package connections
 
 import (
-	"time"
+	"context"
+	"errors"
 
-	"github.com/go-redis/cache/v9"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/aekam27/Semantic/pkg/config"
 )
 
-// NewRedisCache builds the token cache client.
-//
-// go-redis dials lazily, so this cannot fail here; a bad address surfaces on
-// the first cache operation.
-func NewRedisCache(cfg config.RedisConfig) *cache.Cache {
-	ring := redis.NewRing(&redis.RingOptions{
-		Addrs: map[string]string{
-			"server1": cfg.Addr,
-		},
-	})
-
-	return cache.New(&cache.Options{
-		Redis:      ring,
-		LocalCache: cache.NewTinyLFU(1000, time.Minute),
-	})
+// NewRedis checks connectivity before the API accepts requests.
+func NewRedis(ctx context.Context, cfg config.RedisConfig) (*redis.Client, error) {
+	opts := &redis.Options{Addr: cfg.Addr}
+	if cfg.URL != "" {
+		var err error
+		opts, err = redis.ParseURL(cfg.URL)
+		if err != nil {
+			return nil, errors.New("invalid REDIS_URL")
+		}
+	}
+	opts.ContextTimeoutEnabled = true
+	client := redis.NewClient(opts)
+	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
+		return nil, errors.New("unable to connect to Redis")
+	}
+	return client, nil
 }

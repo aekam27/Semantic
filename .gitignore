@@ -32,3 +32,8 @@ venv/
 
 # Coverage
 coverage.out
+
+# Local API build
+/Semantic
+/semantic
+/dist/

@@ -2,100 +2,86 @@ package cache_service
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/go-redis/cache/v9"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
-// newLocalStore builds a TokenStore backed only by the in-process cache, so
-// these tests need no Redis server.
-func newLocalStore(t *testing.T) *TokenStore {
+func instance(t *testing.T, server *miniredis.Miniredis) *TokenStore {
 	t.Helper()
-	return NewTokenStore(cache.New(&cache.Options{
-		LocalCache: cache.NewTinyLFU(1000, time.Minute),
-	}), time.Hour)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	return NewTokenStore(client)
 }
 
-func TestListReturnsNothingWhenNoTokensIssued(t *testing.T) {
-	store := newLocalStore(t)
-
-	records, err := store.List(context.Background())
-	if err != nil {
-		t.Fatalf("List on an empty store returned an error: %v", err)
-	}
-	if len(records) != 0 {
-		t.Fatalf("got %d records, want 0", len(records))
-	}
-}
-
-func TestAddThenList(t *testing.T) {
-	store := newLocalStore(t)
+func TestSessionLifecycleAcrossInstances(t *testing.T) {
+	server := miniredis.RunT(t)
+	a, b := instance(t, server), instance(t, server)
 	ctx := context.Background()
-
-	want := TokenRecord{
-		Email:     "user@example.com",
-		Token:     "tok-1",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	check := func(raw, email string, want bool) {
+		t.Helper()
+		got, err := b.Active(ctx, raw, email)
+		if err != nil || got != want {
+			t.Fatalf("active = %v, %v, want %v", got, err, want)
+		}
 	}
-	if err := store.Add(ctx, want); err != nil {
-		t.Fatalf("Add: %v", err)
+	check("bearer-token", "a", false)
+	if err := a.Add(ctx, "bearer-token", "a", time.Now().Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
 	}
-
-	records, err := store.List(ctx)
-	if err != nil {
-		t.Fatalf("List: %v", err)
+	if err := b.Add(ctx, "second", "a", time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
 	}
-	if len(records) != 1 {
-		t.Fatalf("got %d records, want 1", len(records))
+	for _, k := range server.Keys() {
+		val, err := server.Get(k)
+		if err != nil || strings.Contains(k+val, "bearer-token") {
+			t.Fatal("unexpected Redis data")
+		}
 	}
-	if records[0].Email != want.Email || records[0].Token != want.Token {
-		t.Errorf("got %+v, want %+v", records[0], want)
+	check("bearer-token", "b", false)
+	check("bearer-token", "a", true)
+	check("second", "a", true)
+	server.FastForward(61 * time.Minute)
+	check("second", "a", false)
+	check("bearer-token", "a", true)
+	if err := a.Revoke(ctx, "bearer-token"); err != nil {
+		t.Fatal(err)
+	}
+	check("bearer-token", "a", false)
+	if len(server.Keys()) != 0 {
+		t.Fatal("stale entries in Redis")
 	}
 }
 
-func TestAddDropsExpiredRecords(t *testing.T) {
-	store := newLocalStore(t)
+func TestRejectExpired(t *testing.T) {
+	server := miniredis.RunT(t)
+	if err := instance(t, server).Add(context.Background(), "expired", "a", time.Now().Add(-time.Second)); err == nil || len(server.Keys()) != 0 {
+		t.Fatal("stored an expired token")
+	}
+}
+
+func TestNoLostConcurrentWrites(t *testing.T) {
+	server := miniredis.RunT(t)
+	stores := []*TokenStore{instance(t, server), instance(t, server)}
 	ctx := context.Background()
-
-	stale := TokenRecord{Token: "stale", ExpiresAt: time.Now().Add(-time.Hour).Unix()}
-	if err := store.Add(ctx, stale); err != nil {
-		t.Fatalf("Add stale: %v", err)
-	}
-	fresh := TokenRecord{Token: "fresh", ExpiresAt: time.Now().Add(time.Hour).Unix()}
-	if err := store.Add(ctx, fresh); err != nil {
-		t.Fatalf("Add fresh: %v", err)
-	}
-
-	records, err := store.List(ctx)
-	if err != nil {
-		t.Fatalf("List: %v", err)
-	}
-	if len(records) != 1 {
-		t.Fatalf("got %d records, want 1 (the expired one should be pruned)", len(records))
-	}
-	if records[0].Token != "fresh" {
-		t.Errorf("kept %q, want fresh", records[0].Token)
-	}
-}
-
-func TestExpired(t *testing.T) {
-	now := time.Now()
-	cases := []struct {
-		name string
-		exp  int64
-		want bool
-	}{
-		{"past", now.Add(-time.Second).Unix(), true},
-		{"now", now.Unix(), true},
-		{"future", now.Add(time.Hour).Unix(), false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := TokenRecord{ExpiresAt: tc.exp}.Expired(now)
-			if got != tc.want {
-				t.Errorf("Expired() = %v, want %v", got, tc.want)
+	var wg sync.WaitGroup
+	for i := range 100 {
+		wg.Go(func() {
+			if err := stores[i%2].Add(ctx, fmt.Sprint(i), "same-user", time.Now().Add(time.Hour)); err != nil {
+				t.Error(err)
 			}
 		})
+	}
+	wg.Wait()
+	for i := range 100 {
+		ok, err := stores[1-i%2].Active(ctx, fmt.Sprint(i), "same-user")
+		if err != nil || !ok {
+			t.Errorf("lost session %d: %v", i, err)
+		}
 	}
 }
